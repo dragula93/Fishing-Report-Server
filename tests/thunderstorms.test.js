@@ -40,3 +40,27 @@ test('the location report only archives after the Gemini gate and final renderin
  const archiveInputs=Object.entries(workflow.connections).filter(([,connection])=>connection.main.flat().some(edge=>edge.node==='Archive Immutable Report'));
  assert.deepEqual(archiveInputs.map(([name])=>name),['Unwrap Evidence Archive']);
 });
+
+test('wind direction follows forecast intervals without averaging across north',()=>{
+ const run=normalizeRun({trigger:'manual',scheduled_for:'2026-11-26T00:00:00Z',mode:'render_only'},config);
+ const context=locationContext(run,run.config.locations[0]);
+ context.collectors=syntheticCollectors(context);
+ const [near,off]=context.collectors;
+ const morning=()=>forecastTable(context)[0].morning;
+ const {start,end}=morning();
+ const midpoint=new Date((Date.parse(start)+Date.parse(end))/2).toISOString();
+ const fields=near.records[0].fields;
+ fields.wind_direction=[
+  {start,end:midpoint,value:355,unit:'wmoUnit:degree_(angle)'},
+  {start:midpoint,end,value:45,unit:'wmoUnit:degree_(angle)'}
+ ];
+ off.records[0].fields.wind_direction=[{start,end,value:180,unit:'degrees'}];
+ assert.equal(morning().wind_direction,'From N / NE');
+ assert.equal(forecastTable(context)[1].morning.wind_direction,'From S');
+ fields.wind_direction.pop();
+ assert.equal(morning().wind_direction,'From N (partial coverage)');
+ fields.wind_direction[0].value=361;
+ assert.equal(morning().wind_direction,'Direction unreported');
+ near.status='stale';
+ assert.equal(morning().wind_direction,'Direction unavailable');
+});
