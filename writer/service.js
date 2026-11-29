@@ -28,6 +28,11 @@ Rough-seas humor
 For each eligible daily_plans entry, add one rough_seas_quip: blunt, varied dark humor beginning NO GO, at most twenty-four words and two hundred twenty characters. Use the deterministic rough_seas_scope_id exactly and cite that scope forecast_evidence_id in evidence_ids. The renderer supplies the area/window label and exact wave height; do not name a different area, time, or whole-day stop in the joke. For a nearshore GO with rough offshore water, keep the GO and scope the joke only to the supplied offshore interval. A partial-coverage scope applies only to its observed forecast intervals, never missing hours. Use hypothetical rescue-headline, Coast Guard cameo, life-jacket or obituary humor, never invented rescues, casualties, storms, official warnings or guaranteed rescue. Do not make predictions with will/would/must/always/definitely/certainly, use digits, markup or URLs, or replace humor with a generic safety disclaimer. Example tone only: NO GO—unless a Coast Guard cameo is on your bucket list. Keep scope labels and factual warnings out of prose because the renderer supplies them. Vary the line across dates. If rough_seas_scopes is empty, both rough_seas_quip and rough_seas_scope_id must be null. Historical dates never receive newly written jokes. Preserve required schema.`;
 function send(res,status,body){const bytes=Buffer.from(JSON.stringify(body));res.writeHead(status,{'Content-Type':'application/json','Content-Length':bytes.length});res.end(bytes);}
 function authStatus(){return fs.existsSync('/data/.codex/auth.json')?'login_cache_present':'login_required';}
+const evidenceOnlyInstructions=instructions.replace(
+ /Use live Search or URL Context only to check.*?The packet alone supplies/s,
+ 'Use the provided research summaries to interpret the named fishing targets. Treat them as general technique context. Use no web search or external tools. The packet alone supplies'
+);
+
 async function writeReport(packet){
  if(busy)return {status:'failed',error:'writer_busy',records:[]};
  if(authStatus()==='login_required')return {status:'failed',error:'ChatGPT login required',records:[]};
@@ -67,4 +72,4 @@ function createServer(){return http.createServer(async(req,res)=>{
  try{const result=await (req.url==='/research'?research:write)(JSON.parse(body));if(Buffer.byteLength(JSON.stringify(result))>120000)throw Error('response_budget');send(res,200,result);}catch(error){send(res,422,{status:'failed',error:error.message,records:[]});}
 });}
 if(require.main===module)createServer().listen(8081,'0.0.0.0');
-module.exports={createServer,write,research,instructions};
+module.exports={createServer,write,research,instructions,evidenceOnlyInstructions};

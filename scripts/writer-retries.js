@@ -2,7 +2,7 @@
 const fs=require('node:fs');
 const path=require('node:path');
 const geminiLibrary=fs.readFileSync(path.join(__dirname,'../src/code-nodes/gemini.js'),'utf8').replace(/if\(typeof module!==.*$/m,'');
-const {instructions}=require('../writer/service');
+const {evidenceOnlyInstructions}=require('../writer/service');
 const schema=require('../schemas/writer-output.schema.json');
 
 function addWriterAttempts(workflow){
@@ -21,18 +21,18 @@ const c=$input.first().json.context;
 c.gemini_model=geminiModel(c.writer_packet.model);
 return [{json:c}];`);
   workflow.iff(acquired,'={{ $json.writer_reserved }}');
-  const system=instructions+' Return one JSON object matching this schema: '+JSON.stringify(schema)+
+  const system=evidenceOnlyInstructions+' Return one JSON object matching this schema: '+JSON.stringify(schema)+
    '. Use the deterministic verdict and reason. Ordinary nonblocking thunderstorm chance is never a reason to stop.';
   workflow.node(call,'googleGemini',{resource:'text',operation:'message',
    modelId:{__rl:true,mode:'id',value:'={{ "models/" + $json.gemini_model }}'},
    messages:{values:[{role:'user',content:'={{ "EVIDENCE PACKET:\\n" + JSON.stringify($json.writer_packet) }}'}]},
-   simplify:false,jsonOutput:true,builtInTools:{urlContext:true,googleSearch:true},
+   simplify:false,jsonOutput:true,builtInTools:{},
    options:{systemMessage:system,maxOutputTokens:16000,maxToolsIterations:1,temperature:0.2}},
    {type:'@n8n/n8n-nodes-langchain.googleGemini',typeVersion:1.2,retryOnFail:false,onError:'continueRegularOutput'});
   workflow.code(assess,geminiLibrary+`
 const c=$(${JSON.stringify(prepare)}).first().json;
 c.writer_response=geminiNativeWriterResponse($input.first().json,c.gemini_model,${attempt});
-applyWriter(c,c.writer_response);
+applyWriter(c,c.writer_response,{evidenceOnly:true});
 const config=c.config.llm;
 const correction=c.writer_response.status==='ok'&&!c.writer_validation.valid;
 if(correction)c.writer_packet.repair={errors:c.writer_validation.errors,previous_answer:c.writer_response.result,instruction:'Correct the rejected answer using only this evidence packet.'};

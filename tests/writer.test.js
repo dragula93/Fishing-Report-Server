@@ -39,5 +39,26 @@ test('native Gemini receives explicit location and separates forecast, catches a
   assert.match(node.parameters.options.systemMessage,/News RSS is collected and rendered separately/);
   assert.match(node.parameters.options.systemMessage,/Copy each verdict exactly from daily_plans/);
   assert.match(node.parameters.options.systemMessage,/rough_seas_scope_id/);
+  assert.deepEqual(node.parameters.builtInTools,{});
+  assert.match(node.parameters.options.systemMessage,/Use no web search or external tools/);
  }
+});
+
+test('Tavily only supplies bounded links and sends both discovery paths through robots checks',()=>{
+ const source=require('../workflows/40-source-evidence.json');
+ const report=require('../workflows/20-location-report.json');
+ const call=report.nodes.find(node=>node.name==='Discover Fishing Reports with Tavily');
+ assert.equal(call.parameters.url,'https://api.tavily.com/search');
+ assert.equal(call.parameters.genericAuthType,'httpHeaderAuth');
+ assert.equal(call.retryOnFail,false);
+ for(const name of ['Use HTML Discovery Without Feed','Combine RSS and HTML Discovery']){
+  assert.equal(source.connections[name].main[0][0].node,'Prepare Article Access Check');
+ }
+ assert.equal(source.connections['Prepare Article Access Check'].main[0][0].node,'Check RSS Article Publisher Access');
+ const provider={domain:'spacefish.com',article_limit:2};
+ const publisher={url:'https://spacefish.com/weekly-fishing-report/',title:'Fishing report',robots_allowed:true};
+ const denied={url:'https://spacefish.com/private-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:false};
+ const found={url:'https://spacefish.com/offshore-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:true};
+ const external={...found,url:'https://other.example/offshore-report'};
+ assert.deepEqual(Array.from(sandbox.selectPublisherAndSearchArticles({links:[publisher,denied,external,found]},provider,11),link=>link.url),[publisher.url,found.url]);
 });

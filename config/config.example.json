@@ -13,6 +13,7 @@
     "delivery_target_hour": 20,
     "catch_up_hours": 12
   },
+  "tavily_discovery": {"enabled": false},
   "thunderstorm_policy": {
     "enabled": true,
     "percentage_basis": "point_probability",

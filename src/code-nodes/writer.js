@@ -119,13 +119,13 @@ function validateWriter(result,packet) {
  for(const item of result.limitations||[])if(typeof item==='string'&&(/\d|https?:|[%<>]/.test(item)||item.length>1000))fail('Invalid limitation text');
  return {valid:errors.length===0,errors:[...new Set(errors)],rough_seas_warnings:roughWarnings};
 }
-function applyWriter(context,response) {
+function applyWriter(context,response,{evidenceOnly=false}={}) {
  const body=response?.body??response;
  const validation=body?.status==='ok'?validateWriter(body.result,context.writer_packet):{valid:false,errors:[body?.error||'Writer unavailable']};
  context.writer_validation=validation;
- if(validation.valid&&!context.use_fixtures&&context.writer_packet.research?.sources?.length&&!(body?.research?.web_search_calls>0)){validation.valid=false;validation.errors.push('Writer did not perform the required live research');}
+ if(validation.valid&&!evidenceOnly&&!context.use_fixtures&&context.writer_packet.research?.sources?.length&&!(body?.research?.web_search_calls>0)){validation.valid=false;validation.errors.push('Writer did not perform the required live research');}
  context.report.writer={backend:'codex_chatgpt',attempts:context.writer_attempt||null,primary_provider_error:body?.error||null,status:validation.valid?'validated':'factual_fallback',usage:body?.usage||null,validation_errors:validation.errors};
- if(context.report.bite_research)context.report.bite_research={...context.report.bite_research,status:validation.valid&&body?.research?.web_search_calls>0?'live_researched':'unavailable',web_search_calls:body?.research?.web_search_calls||0,checked_at:body?.research?.checked_at||null};
+ if(context.report.bite_research)context.report.bite_research={...context.report.bite_research,status:validation.valid?(evidenceOnly?'provided_research':body?.research?.web_search_calls>0?'live_researched':'unavailable'):'unavailable',web_search_calls:body?.research?.web_search_calls||0,checked_at:body?.research?.checked_at||null};
  if(validation.valid){context.report.overview_claims=body.result.overview;context.report.overview=body.result.overview.map(x=>x.sentence).join(' ');context.report.recommendations=body.result.recommendations;context.report.warnings.push(...body.result.limitations);context.report.daily_outlook=context.report.daily_outlook.map(plan=>{if(plan.historical)return plan;const item=body.result.daily.find(d=>d.date===plan.date);const option=context.writer_packet.fishing_options.find(o=>o.candidate_id===item.candidate_id)||null;return {...plan,...item,option,research_expectation:item.evidence_ids.some(id=>context.writer_packet.evidence[id]?.kind==='research')};});context.report.outlook_mode=context.report.daily_outlook.some(d=>d.verdict==='go')?'conditional_outlook':'limited_evidence';}
  if(validation.valid&&typeof applyRoughSeasWriter==='function')applyRoughSeasWriter(context,body.result.daily);
  return context;

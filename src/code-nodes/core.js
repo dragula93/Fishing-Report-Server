@@ -532,7 +532,7 @@ function render(report) {
  for(const [url,title] of requested){html+=`<p style="font-size:12px;margin:5px 0">${safeLink(url,title)}</p>`;lines.push(title+': '+url);}
  for(const e of (report.evidence||[]).filter(e=>e.regional_context_only).slice(0,2))sourceLinks.set(e.url,{title:'Regional context — '+e.title,date:e.fishing_date||'trip date unknown'});
  for(const [url,s] of [...sourceLinks].slice(0,24)){html+=`<p style="font-size:12px;margin:5px 0">${safeLink(url,s.title)} · ${escapeHtml(s.date)}</p>`;lines.push(s.title+' ('+s.date+'): '+url);}
- if(report.bite_research?.status==='live_researched'){
+ if(['live_researched','provided_research'].includes(report.bite_research?.status)){
   const used=new Set(report.daily_outlook.flatMap(d=>d.evidence_ids||[]));
   const links=report.bite_research.sources.filter(s=>used.has(s.evidence_id));
   html+=`<p style="font-size:10px;color:#536775">Fishing insight references: ${links.map(s=>safeLink(s.url,s.title)).join(' · ')}</p>`;
