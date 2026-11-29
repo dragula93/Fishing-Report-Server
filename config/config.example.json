@@ -13,12 +13,18 @@
     "delivery_target_hour": 20,
     "catch_up_hours": 12
   },
+  "thunderstorm_policy": {
+    "enabled": true,
+    "percentage_basis": "point_probability",
+    "red_above_percent": 80,
+    "yellow_from_percent": 50
+  },
   "llm": {
-    "backend": "codex_chatgpt",
+    "backend": "google_gemini",
     "enabled": false,
     "model": null,
-    "max_repair_attempts": 1,
-    "max_calls_per_run": 2,
+    "max_repair_attempts": 3,
+    "max_calls_per_run": 4,
     "api_fallback_enabled": false,
     "monthly_budget_usd": null
   },

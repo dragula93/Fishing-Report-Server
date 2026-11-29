@@ -82,7 +82,9 @@ function validateWriter(result,packet) {
   // aggregate "mixed" label must not erase the underlying component comparison.
   if(weatherTrend&&/\b(?:improv|decreas)\w*/i.test(weatherText)&&!deltas.some(d=>d<0))fail('Improvement is not supported by cited forecast');
   if(weatherTrend&&/\b(?:deteriorat|increas)\w*/i.test(weatherText)&&!deltas.some(d=>d>0))fail('Deterioration is not supported by cited forecast');
-  if(/\bthunderstorms?\b/i.test(text)&&!supported.some(e=>e.kind==='forecast'&&(e.day.thunderstorm_forecast||e.morning.thunderstorm_forecast||e.afternoon.thunderstorm_forecast)))fail('Storm claim is not supported by cited forecast');
+  if(/\bthunderstorms?\b/i.test(text)&&!supported.some(e=>e.kind==='forecast'&&[e.day,e.morning,e.afternoon].some(segment=>segment.thunderstorm_forecast||segment.thunderstorm?.peak>0)))fail('Storm claim is not supported by cited forecast');
+  if(/(?:stop|cancel|stay ashore|don['’]t go|no.go|hold|avoid|unsafe).{0,55}(?:thunderstorm|lightning)|(?:thunderstorm|lightning).{0,55}(?:stop|cancel|stay ashore|don['’]t go|no.go|hold|avoid|unsafe)/i.test(text)&&
+   !forecasts.some(e=>[e.morning,e.afternoon].some(segment=>segment.thunderstorm?.blocking)))fail('Cited thunderstorm forecast does not block a fishing window');
  };
  if(!Array.isArray(result.daily)||result.daily.length!==(packet.refresh_dates||packet.window.dates).length)fail('Expected one daily recommendation per refreshed report date');
  const seenDates=new Set();
@@ -122,7 +124,7 @@ function applyWriter(context,response) {
  const validation=body?.status==='ok'?validateWriter(body.result,context.writer_packet):{valid:false,errors:[body?.error||'Writer unavailable']};
  context.writer_validation=validation;
  if(validation.valid&&!context.use_fixtures&&context.writer_packet.research?.sources?.length&&!(body?.research?.web_search_calls>0)){validation.valid=false;validation.errors.push('Writer did not perform the required live research');}
- context.report.writer={backend:'codex_chatgpt',status:validation.valid?'validated':'factual_fallback',usage:body?.usage||null,validation_errors:validation.errors};
+ context.report.writer={backend:'codex_chatgpt',attempts:context.writer_attempt||null,primary_provider_error:body?.error||null,status:validation.valid?'validated':'factual_fallback',usage:body?.usage||null,validation_errors:validation.errors};
  if(context.report.bite_research)context.report.bite_research={...context.report.bite_research,status:validation.valid&&body?.research?.web_search_calls>0?'live_researched':'unavailable',web_search_calls:body?.research?.web_search_calls||0,checked_at:body?.research?.checked_at||null};
  if(validation.valid){context.report.overview_claims=body.result.overview;context.report.overview=body.result.overview.map(x=>x.sentence).join(' ');context.report.recommendations=body.result.recommendations;context.report.warnings.push(...body.result.limitations);context.report.daily_outlook=context.report.daily_outlook.map(plan=>{if(plan.historical)return plan;const item=body.result.daily.find(d=>d.date===plan.date);const option=context.writer_packet.fishing_options.find(o=>o.candidate_id===item.candidate_id)||null;return {...plan,...item,option,research_expectation:item.evidence_ids.some(id=>context.writer_packet.evidence[id]?.kind==='research')};});context.report.outlook_mode=context.report.daily_outlook.some(d=>d.verdict==='go')?'conditional_outlook':'limited_evidence';}
  if(validation.valid&&typeof applyRoughSeasWriter==='function')applyRoughSeasWriter(context,body.result.daily);

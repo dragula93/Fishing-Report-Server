@@ -97,6 +97,8 @@ function gridIntervals(field,targetUnit) {
     const [start,duration]=row.validTime.split('/');
     const end=new Date(Date.parse(start)+durationHours(duration)*3600000).toISOString();
     let value=row.value;
+    if(targetUnit==='percent' && (!Number.isFinite(value)||value<0||value>100||
+      ![null,undefined,'wmoUnit:percent','nwsUnit:percent','%'].includes(field.uom))) value=null;
     if(value!==null && typeof value==='number') {
       if(targetUnit==='knots') {
         if(field.uom==='wmoUnit:km_h-1') value/=1.852;
@@ -107,14 +109,14 @@ function gridIntervals(field,targetUnit) {
         else if(field.uom!=='wmoUnit:ft') value=null;
       } else if(targetUnit==='seconds' && !['nwsUnit:s','wmoUnit:s'].includes(field.uom)) value=null;
     }
-    return {start,end,value:value===null?null:(typeof value==='number'&&targetUnit!=='feet'?Math.round(value*100)/100:value),unit:targetUnit||field.uom};
+    return {start,end,value:value===null?null:(typeof value==='number'&&!['feet','percent'].includes(targetUnit)?Math.round(value*100)/100:value),unit:targetUnit||field.uom};
   });
 }
 function normalizeGrid(collector,context,now=new Date().toISOString()) {
   if(collector.status==='failed') return collector;
   const data=collector.raw.properties;
   if(!data) return {...collector,status:'failed',error:'Missing grid properties'};
-  const fields={wind_knots:gridIntervals(data.windSpeed,'knots'),gust_knots:gridIntervals(data.windGust,'knots'),wind_direction:gridIntervals(data.windDirection),seas_ft:gridIntervals(data.waveHeight,'feet'),period_seconds:gridIntervals(data.wavePeriod,'seconds'),period2_seconds:gridIntervals(data.wavePeriod2,'seconds'),weather:gridIntervals(data.weather),hazards:gridIntervals(data.hazards)};
+  const fields={wind_knots:gridIntervals(data.windSpeed,'knots'),gust_knots:gridIntervals(data.windGust,'knots'),wind_direction:gridIntervals(data.windDirection),seas_ft:gridIntervals(data.waveHeight,'feet'),period_seconds:gridIntervals(data.wavePeriod,'seconds'),period2_seconds:gridIntervals(data.wavePeriod2,'seconds'),thunder_percent:gridIntervals(data.probabilityOfThunder,'percent'),weather:gridIntervals(data.weather),hazards:gridIntervals(data.hazards)};
   const issued=data.updateTime||data.generatedAt||null;
   const stale=!issued || (Date.parse(now)-Date.parse(issued))>context.config.quality.forecast_max_age_hours*3600000;
   return {...collector,status:stale?'stale':'ok',issued_at:issued,records:[{point_id:collector.point_id,zone:collector.zone,fields}],warnings:stale?['Forecast issuance is missing or stale']:[],coverage:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.filter(r=>r.value!==null).at(-1)?.end||null]))};
@@ -176,6 +178,49 @@ function conditionPreference(summary,vessel,hazards=[]) {
   if(summary.gust_knots.max>gustLimit)return 'outside combined wind/gust preference';
   return 'within configured preferences; recheck before departure';
 }
+function thunderstormDecision(fields,start,end,fresh,policy,mentioned) {
+  const chance=numericSummary(fields.thunder_percent||[],start,end);
+  const weather=numericSummary((fields.weather||[]).filter(row=>Array.isArray(row.value))
+    .map(row=>({...row,value:0})),start,end);
+  const peak=fresh?chance.max:null;
+  const blocking=policy?.enabled ? peak!==null&&peak>policy.red_above_percent : mentioned;
+  const complete=chance.coverage==='complete';
+  const noneReported=fresh&&!mentioned&&peak===null&&weather.coverage==='complete';
+  const color=blocking?'RED':noneReported||fresh&&complete&&peak<policy?.yellow_from_percent?'GREEN':'YELLOW';
+  const description=peak!==null
+    ? String(peak)+'% peak overlapping forecast-period point chance'+(complete?'':' (partial coverage)')
+    : noneReported?'None reported':fresh?'Point chance unreported':'Fresh forecast unavailable';
+  return {peak,blocking,color,description};
+}
+function decisionFactors(values,vessel,fresh,alertsChecked,hazards,thunderstorm) {
+  const rule=values.seas_ft.max===null?null:vessel.wave_period_rules?.find(r=>r.max_exclusive?
+    values.seas_ft.max<r.max_seas_ft:values.seas_ft.max<=r.max_seas_ft);
+  const gustLimit=values.wind_knots.max===null?null:values.wind_knots.max<15?
+    vessel.max_gust_below_15_knots:vessel.max_gust_at_or_above_15_knots;
+  function metric(label,summary,unit,limit,minimum=false,strict=false,dependencyReady=true) {
+    const actual=minimum?summary.min:summary.max;
+    const applicable=Number.isFinite(limit);
+    const tested=fresh&&actual!==null&&applicable;
+    const fails=tested&&(minimum?(strict?actual<=limit:actual<limit):(strict?actual>=limit:actual>limit));
+    const near=tested&&(minimum?actual<=limit*1.1:actual>=limit*0.9);
+    const complete=tested&&summary.coverage==='complete'&&dependencyReady;
+    const reason=!fresh?'stale or unavailable forecast':!applicable?'limit dependency unavailable':
+      fails?'outside limit':!complete?'incomplete forecast or dependency':near?'near limit':'within limit';
+    const comparator=minimum?(strict?'>':'≥'):(strict?'<':'≤');
+    const reading=actual===null?'Unavailable':actual.toFixed(1)+' '+unit;
+    const threshold=applicable?' (limit '+comparator+limit+' '+unit+')':'';
+    return {label,color:fails?'RED':complete&&!near?'GREEN':'YELLOW',description:reading+threshold+' · '+reason};
+  }
+  return [
+    metric('Waves',values.seas_ft,'ft',vessel.max_seas_ft),
+    metric('Wave period',values.period_seconds,'s',rule?.min_period_seconds,true,rule?.period_exclusive,values.seas_ft.coverage==='complete'),
+    metric('Sustained wind',values.wind_knots,'kt',vessel.max_wind_knots,false,true),
+    metric('Gusts',values.gust_knots,'kt',gustLimit,false,false,values.wind_knots.coverage==='complete'),
+    {label:'Thunderstorms',color:thunderstorm.color,description:thunderstorm.description},
+    {label:'Official alerts / hazards',color:hazards.length?'RED':alertsChecked&&fresh?'GREEN':'YELLOW',
+      description:hazards.join(', ')||(alertsChecked&&fresh?'None reported':'Coverage unavailable')}
+  ];
+}
 function forecastTable(context) {
   const grids=context.collectors.filter(c=>c.source_id.startsWith('grid_'));
   const alerts=context.collectors.find(c=>c.source_id==='nws_alerts');
@@ -188,8 +233,16 @@ function forecastTable(context) {
       const hazards=(alerts?.records||[]).filter(r=>Date.parse(r.onset||r.effective)<Date.parse(end)&&Date.parse(r.ends||r.expires)>Date.parse(start));
       const gridHazards=(fields.hazards||[]).filter(r=>Date.parse(r.start)<Date.parse(end)&&Date.parse(r.end)>Date.parse(start)&&Array.isArray(r.value)&&r.value.length);
       const weather=(fields.weather||[]).filter(r=>Date.parse(r.start)<Date.parse(end)&&Date.parse(r.end)>Date.parse(start)).flatMap(r=>r.value||[]).filter(w=>/thunder/i.test(w.weather||''));
-      const preference=!alerts||alerts.status==='failed'?'insufficient information: alert status unavailable':grid?.status==='stale'?'insufficient information: stale forecast':conditionPreference(values,context.location.vessel,[...hazards,...gridHazards,...weather]);
-      return {name,start,end,...values,preference,hazards:hazards.map(h=>h.event),thunderstorm_forecast:weather.length>0,grid_hazards:gridHazards.flatMap(r=>r.value)};
+      const thunderstorm=thunderstormDecision(fields,start,end,grid?.status==='ok',context.config?.thunderstorm_policy,weather.length>0);
+      const official=[...hazards,...gridHazards];
+      const preference=!alerts||alerts.status==='failed'?'insufficient information: alert status unavailable':
+        grid?.status==='stale'?'insufficient information: stale forecast':official.length?'official hazard applies; review alert':
+        thunderstorm.blocking?'outside thunderstorm preference':conditionPreference(values,context.location.vessel);
+      const officialLabels=[...hazards.map(h=>h.event),...gridHazards.flatMap(r=>r.value)
+        .map(h=>[h.phenomenon,h.significance].filter(Boolean).join(' ')||'NOAA grid hazard')];
+      const decision_factors=decisionFactors(values,context.location.vessel,grid?.status==='ok',
+        ['ok','empty'].includes(alerts?.status),officialLabels,thunderstorm);
+      return {name,start,end,...values,preference,hazards:hazards.map(h=>h.event),thunderstorm_forecast:weather.length>0,thunderstorm,decision_factors,grid_hazards:gridHazards.flatMap(r=>r.value)};
     });
     const [day,morning,afternoon]=segments;
     let trend='trend unavailable';
@@ -392,6 +445,39 @@ function render(report) {
  lines.push('Named spots are report leads; verify route within 40 nm and current targeting/harvest rules. GO means the forecast window fits your weather preferences.');
  const news=typeof renderFishingNews==='function'?renderFishingNews(report):null;
  if(news){html+=news.html;lines.push(...news.lines);}
+ if(report.writer?.status==='factual_fallback'){
+  const attempted=report.writer.attempts;
+  const failure=report.writer.primary_provider_error?.replaceAll('_',' ')||'response validation failed';
+  const note='Factual report. No validated AI narrative'+(attempted?' after '+attempted+' Gemini attempt'+(attempted===1?'':'s'):'')+' ('+failure+').';
+  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
+ if(report.forecast_table.some(row=>row.morning.decision_factors)){
+  html+='<h2 style="font-size:16px">Forecast decision factors</h2>';
+  lines.push('', 'Forecast decision factors');
+  const colors={GREEN:'#17653a',YELLOW:'#805500',RED:'#a32222'};
+  for(const row of report.forecast_table){
+   const selected=report.daily_outlook.find(day=>day.date===row.date&&day.point_id===row.point_id&&day.verdict==='go');
+   for(const segment of [row.morning,row.afternoon]){
+    if(!segment.decision_factors)continue;
+    const window=segment.name==='morning'?'AM 06:00–12:00':'PM 12:00–18:00';
+    const title=[row.date,row.point_id+' ('+row.zone+')',window,selected?.window===segment.name?'Selected GO window':null].filter(Boolean).join(' · ');
+    html+='<h3 style="font-size:13px;margin:12px 0 4px">'+escapeHtml(title)+'</h3>';
+    html+='<table role="presentation" width="100%" style="table-layout:fixed;border-collapse:collapse;font-size:11px"><tr>';
+    lines.push(title);
+    for(const [index,factor] of segment.decision_factors.entries()){
+     const detail=factor.label+' · '+factor.description;
+     const fullWidth=index>=4;
+     if(fullWidth)html+='<tr>';
+     html+='<td '+(fullWidth?'colspan="4" ':'')+'style="border:1px solid #dce5e8;padding:5px;vertical-align:top;overflow-wrap:anywhere">';
+     html+='<strong style="color:'+colors[factor.color]+'">'+factor.color+'</strong><br>'+escapeHtml(detail)+'</td>';
+     if(index>=3)html+='</tr>';
+     lines.push(factor.color+' '+detail);
+    }
+    html+='</table>';
+   }
+  }
+ }
  html+='<h2 style="font-size:16px">Report sources</h2>';
  if(typeof communityDisplayLines==='function')for(const line of communityDisplayLines(report)){
   html+=`<p style="font-size:11px;color:#536775">${escapeHtml(line)}</p>`;lines.push(line);

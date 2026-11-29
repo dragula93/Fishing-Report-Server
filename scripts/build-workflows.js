@@ -167,26 +167,9 @@ console.log('Added actual Phase 2 source collector and parent source loop.');
 
 // Restricted subscription writer. One initial call and one repair; facts remain deterministic.
 delete loc.data.connections['Validate and Render Factual Briefing'];
-loc.code('Assemble Sanitized Writer Packet',`const c=$input.first().json;c.writer_packet=writerPacket(c);c.writer_attempt=1;return [{json:c}];`);
+loc.code('Assemble Sanitized Writer Packet',`const c=$input.first().json;c.writer_packet=writerPacket(c);return [{json:c}];`);
 loc.iff('Writer Enabled and Marine Data Available?','={{ $json.config.llm.enabled && !$json.use_fixtures && $json.writer_packet.marine_data_available }}');
-loc.pg('Reserve Initial Writer Call','SELECT reserve_writer($1::jsonb) AS context;');
-loc.code('Unwrap Initial Writer Reservation','return [{json:$input.first().json.context}];');
-loc.iff('Initial Writer Reservation Acquired?','={{ $json.writer_reserved }}');
-loc.http('Call Restricted Codex Writer','http://writer:8081/write','json','POST','={{ JSON.stringify($json.writer_packet) }}');
-for(const name of ['Call Restricted Codex Writer']){const n=loc.data.nodes.find(n=>n.name===name);n.retryOnFail=false;n.parameters.options.timeout=195000;}
-loc.code('Validate Initial Writer Answer',`const c=$('Unwrap Initial Writer Reservation').first().json;const r=$input.first().json;c.writer_response=r.body??r;applyWriter(c,c.writer_response);return [{json:c}];`);
-loc.pg('Record Initial Writer Outcome',`UPDATE writer_calls SET finished_at=now(),status=$2,usage=$3::jsonb,diagnostic=$4::jsonb WHERE run_id=$1 AND attempt=1;SELECT $5::jsonb AS context;`,'={{ [$json.db_run_id,$json.writer_validation.valid?"validated":"failed",JSON.stringify($json.writer_response.usage||null),JSON.stringify($json.writer_validation),JSON.stringify($json)] }}');
-loc.code('Unwrap Initial Writer Outcome','return [{json:$input.first().json.context}];');
-loc.iff('Bounded Writer Repair Needed?','={{ !$json.writer_validation.valid && $json.writer_response.status === "ok" && $json.config.llm.max_repair_attempts > 0 }}');
-loc.code('Prepare One Writer Repair',`const c=$input.first().json;c.writer_attempt=2;c.writer_packet.repair={errors:c.writer_validation.errors,previous_answer:c.writer_response.result,instruction:'Correct the rejected answer using only the same packet. Use no numeric claims or URLs in prose.'};return [{json:c}];`);
-loc.pg('Reserve Repair Writer Call','SELECT reserve_writer($1::jsonb) AS context;');
-loc.code('Unwrap Repair Writer Reservation','return [{json:$input.first().json.context}];');
-loc.iff('Repair Reservation Acquired?','={{ $json.writer_reserved }}');
-loc.http('Call Codex Writer Repair','http://writer:8081/write','json','POST','={{ JSON.stringify($json.writer_packet) }}');
-{const n=loc.data.nodes.find(n=>n.name==='Call Codex Writer Repair');n.retryOnFail=false;n.parameters.options.timeout=195000;}
-loc.code('Validate Repair or Keep Fallback',`const c=$('Unwrap Repair Writer Reservation').first().json;const r=$input.first().json;c.writer_response=r.body??r;applyWriter(c,c.writer_response);return [{json:c}];`);
-loc.pg('Record Repair Writer Outcome',`UPDATE writer_calls SET finished_at=now(),status=$2,usage=$3::jsonb,diagnostic=$4::jsonb WHERE run_id=$1 AND attempt=2;SELECT $5::jsonb AS context;`,'={{ [$json.db_run_id,$json.writer_validation.valid?"validated":"failed",JSON.stringify($json.writer_response.usage||null),JSON.stringify($json.writer_validation),JSON.stringify($json)] }}');
-loc.code('Unwrap Repair Writer Outcome','return [{json:$input.first().json.context}];');
+require('./writer-retries').addWriterAttempts(loc);
 loc.iff('Live Alert Recheck Required?','={{ !$json.use_fixtures }}');
 loc.http('Recheck Alerts Before Final Archive','={{ "https://api.weather.gov/alerts/active?zone="+$json.location.marine_zones.join(",") }}');
 loc.code('Apply Final Alert Recheck',`const c=$('Live Alert Recheck Required?').first().json;const e=normalizeAlerts(envelope(c,'nws_alerts',$input.first().json,'json',(c.location.marine_provider==='open_meteo'?($input.first().json.body??$input.first().json).authority_url||null:'https://api.weather.gov/alerts/active?zone='+c.location.marine_zones.join(','))));const prior=c.collectors.find(x=>x.source_id==='nws_alerts');const changed=JSON.stringify(prior?.records||[])!==JSON.stringify(e.records)||e.status==='failed';c.collectors=c.collectors.filter(x=>x.source_id!=='nws_alerts');c.collectors.push(e);c.report.forecast_table=forecastTable(c);c.report.sources=c.report.sources.filter(x=>x.source_id!=='nws_alerts');c.report.sources.push({source_id:e.source_id,url:e.url,status:e.status,issued_at:e.issued_at,retrieved_at:e.retrieved_at});refreshDailyAfterAlerts(c,changed);c.final_alert_checked_at=e.retrieved_at;return [{json:c}];`);
@@ -194,11 +177,7 @@ loc.code('Render Final Validated Report',`const c=$input.first().json;invariant(
 loc.pg('Archive Fishing Evidence','SELECT archive_fishing_evidence($1::jsonb); SELECT $1::jsonb AS context;');
 loc.code('Unwrap Evidence Archive','return [{json:$input.all().map(i=>i.json).find(i=>i.context).context}];');
 loc.chain('Validate and Render Factual Briefing','Assemble Sanitized Writer Packet','Writer Enabled and Marine Data Available?');
-loc.link('Writer Enabled and Marine Data Available?','Reserve Initial Writer Call',0);loc.link('Writer Enabled and Marine Data Available?','Live Alert Recheck Required?',1);
-loc.chain('Reserve Initial Writer Call','Unwrap Initial Writer Reservation','Initial Writer Reservation Acquired?');loc.link('Initial Writer Reservation Acquired?','Call Restricted Codex Writer',0);loc.link('Initial Writer Reservation Acquired?','Live Alert Recheck Required?',1);
-loc.chain('Call Restricted Codex Writer','Validate Initial Writer Answer','Record Initial Writer Outcome','Unwrap Initial Writer Outcome','Bounded Writer Repair Needed?');loc.link('Bounded Writer Repair Needed?','Prepare One Writer Repair',0);loc.link('Bounded Writer Repair Needed?','Live Alert Recheck Required?',1);
-loc.chain('Prepare One Writer Repair','Reserve Repair Writer Call','Unwrap Repair Writer Reservation','Repair Reservation Acquired?');loc.link('Repair Reservation Acquired?','Call Codex Writer Repair',0);loc.link('Repair Reservation Acquired?','Live Alert Recheck Required?',1);
-loc.chain('Call Codex Writer Repair','Validate Repair or Keep Fallback','Record Repair Writer Outcome','Unwrap Repair Writer Outcome','Live Alert Recheck Required?');loc.link('Live Alert Recheck Required?','Recheck Alerts Before Final Archive',0);loc.link('Live Alert Recheck Required?','Render Final Validated Report',1);loc.chain('Recheck Alerts Before Final Archive','Apply Final Alert Recheck','Render Final Validated Report','Archive Fishing Evidence','Unwrap Evidence Archive','Archive Immutable Report');
+loc.link('Live Alert Recheck Required?','Recheck Alerts Before Final Archive',0);loc.link('Live Alert Recheck Required?','Render Final Validated Report',1);loc.chain('Recheck Alerts Before Final Archive','Apply Final Alert Recheck','Render Final Validated Report','Archive Fishing Evidence','Unwrap Evidence Archive','Archive Immutable Report');
 loc.save('20-location-report.json');
 manifest.bundle_version='0.3.0-phase3';manifest.phase='3';manifest.implemented.push('sanitized subscription writer packet','atomic two-call reservations','one repair and factual fallback','final alert recheck','fishing evidence persistence');manifest.pending=['writer authentication and live generation pilot','delivery','failure handler','fresh-instance final bundle reimport'];
 fs.writeFileSync(path.join(outputRoot,'manifest.json'),JSON.stringify(manifest,null,2)+'\n');
