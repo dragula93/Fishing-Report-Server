@@ -54,9 +54,10 @@ function geminiNativeWriterResponse(response,model,attempt){
  const body=response?.body??response??{};
  const finish=body.candidates?.[0]?.finishReason;
  const retry_delay=geminiRetryDelay(response,attempt);
+ const rateLimited=typeof body.error==='string'&&/too many requests|rate.limit/i.test(body.error);
  if(finish==='MAX_TOKENS')return {status:'failed',error:'output_budget_exhausted',backend:'google_gemini',model,retry_delay:0};
  if(body.error||response?.error||finish&&finish!=='STOP'){
-  return {status:'failed',error:retry_delay?'temporary_gemini_failure':geminiFailure(response)||'gemini_generation_stopped',
+  return {status:'failed',error:retry_delay?'temporary_gemini_failure':rateLimited?'rate_limited':geminiFailure(response)||'gemini_generation_stopped',
    backend:'google_gemini',model,retry_delay};
  }
  return {...geminiWriterResponse(response),model:body.modelVersion||model,retry_delay};

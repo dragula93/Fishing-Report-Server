@@ -385,6 +385,39 @@ function renderDetailed(report) {
   html+='</main></body></html>';
   return {html,text,markdown,subject:`${report.fixture?'[FIXTURE] ':''}${report.delayed?'[DELAYED] ':''}${report.title}`};
 }
+function renderDailyDecisionFactors(report,day) {
+ const rows=report.forecast_table.filter(row=>row.date===day.date&&row.morning.decision_factors);
+ if(day.historical||!rows.length)return {html:'',lines:[]};
+ const heading='Decision factors · AM / PM';
+ const lines=[heading];
+ const palette={GREEN:['#e4f3e7','#17653a'],YELLOW:['#fff1cc','#694900'],RED:['#fbe7e4','#912424']};
+ const cell='padding:6px 5px;border:1px solid #d4dfe3;vertical-align:top;text-align:left;overflow-wrap:anywhere';
+ let html='<h3 style="font-size:14px;margin:12px 0 5px">'+heading+'</h3>';
+ html+='<table aria-label="AM and PM decision factors" width="100%" style="table-layout:fixed;border-collapse:collapse;font-size:11px;line-height:1.4"><thead><tr>';
+ for(const label of ['Waves','Period','Wind','Gusts'])html+='<th style="'+cell+';background:#eef4f6">'+label+'</th>';
+ html+='</tr></thead><tbody>';
+ for(const row of rows)for(const segment of [row.morning,row.afternoon]){
+  if(!segment.decision_factors)continue;
+  const point=row.point_label||row.point_id;
+  const window=segment.name==='morning'?'AM 06:00–12:00':'PM 12:00–18:00';
+  const selected=day.point_id===row.point_id&&day.window===segment.name&&day.verdict==='go';
+  const title=[point[0].toUpperCase()+point.slice(1),row.zone,window,selected?'Selected GO window':null].filter(Boolean).join(' · ');
+  lines.push(title);
+  html+='<tr><th scope="rowgroup" colspan="4" style="'+cell+';background:#eaf1f4">'+escapeHtml(title)+'</th></tr><tr>';
+  for(const [index,factor] of segment.decision_factors.entries()){
+   const [background,color]=palette[factor.color]||palette.YELLOW;
+   const style=cell+';background-color:'+background+';color:'+color;
+   const status='<strong>● '+escapeHtml(factor.color)+'</strong>';
+   const label=escapeHtml(factor.label);
+   const detail=escapeHtml(factor.description);
+   if(index<4)html+='<td bgcolor="'+background+'" style="'+style+'">'+status+'<br>'+detail+'</td>';
+   else html+='<tr><td bgcolor="'+background+'" colspan="4" style="'+style+'"><strong>'+label+'</strong> · '+status+' — '+detail+'</td></tr>';
+   if(index===3)html+='</tr>';
+   lines.push(factor.label+' · '+factor.color+' — '+factor.description);
+  }
+ }
+ return {html:html+'</tbody></table>',lines};
+}
 function render(report) {
  if(!report.daily_outlook?.length)return renderDetailed(report);
  const zone=report.window.timezone,lines=[report.title,report.fixture?'SYNTHETIC FIXTURE — NOT CURRENT CONDITIONS':report.delayed?'Delayed Wednesday replay':'',report.overview,''];
@@ -400,7 +433,37 @@ function render(report) {
  const water=selectedTemperature(report);
  const waterNote=water?`Latest ${water.station==='41113'?'nearshore':'offshore'} surface water: ${water.water_temperature_f.toFixed(1)}°F · buoy ${water.station} · ${new Intl.DateTimeFormat('en-US',{timeZone:zone,month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(new Date(water.observed_at))}.`:'Surface water temperature: no fresh reading available.';
  html+=`<p style="font-size:12px;color:#536775">${escapeHtml(waterNote)}</p>`;lines.push(waterNote,'');
+ if(report.writer?.status==='factual_fallback'){
+  const attempted=report.writer.attempts;
+  const failure=report.writer.primary_provider_error?.replaceAll('_',' ')||'response validation failed';
+  const note='Factual report. No validated AI narrative'+(attempted?' after '+attempted+' Gemini attempt'+(attempted===1?'':'s'):'')+' ('+failure+').';
+  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
+ else if(report.writer?.status==='validated'){
+  const note='AI summary: Google Gemini ('+report.writer.model+'), validated against report evidence and weather limits.';
+  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
+ if(report.collected_at&&Number.isFinite(Date.parse(report.collected_at))){
+  const collected='Conditions collected '+new Intl.DateTimeFormat('en-US',{timeZone:zone,dateStyle:'medium',timeStyle:'short'}).format(new Date(report.collected_at))+' local time';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(collected)+'</p>';
+  lines.push(collected);
+ }
+ if(report.forecast_table.some(row=>row.morning.decision_factors)){
+  const legend='GREEN within limits. YELLOW near a limit or forecast incomplete. RED outside limits or an official hazard. Thunderstorm point chance of 50–80% is yellow and nonblocking. Above 80% is red.';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(legend)+'</p>';
+  lines.push(legend);
+ }
+ const collectedDate=Number.isFinite(Date.parse(report.collected_at))?localDate(report.collected_at,zone):null;
+ const livePreview=report.namespace==='test'&&!report.fixture&&report.window.dates.includes(collectedDate);
+ if(livePreview&&collectedDate>report.window.period_start){
+  const note='Live preview begins '+collectedDate+'. Earlier days have already elapsed.';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
  for(const day of report.daily_outlook){
+  if(livePreview&&day.date<collectedDate)continue;
   const weekday=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',weekday:'short',month:'short',day:'numeric'}).format(new Date(day.date+'T12:00:00Z'));
   const label=(labels[day.verdict]||labels.hold)+(day.historical?' · Previously issued; not refreshed':''),option=day.option;
   const row=report.forecast_table.find(r=>r.date===day.date&&r.point_id===(day.point_id||'nearshore'));
@@ -419,8 +482,9 @@ function render(report) {
   const insight=`${Number.isFinite(timing.tide_range_ft)?`Port tide swing ${timing.tide_range_ft.toFixed(1)} ft (${(timing.tides||[])[0]?.datum||'datum unknown'}). `:''}${day.tide_moon_note}`;
   const basis=option?`${option.basis}; ${option.bite_assessment==='slow'?'latest reported bite slow':option.basis.startsWith('current')?'reported activity':'historical lead'}.`:'';
   const line=`${weekday}: ${label}${day.window?' ('+day.window+')':''}. ${plan} ${day.reason}`;
-  lines.push(line,condition,basis,lunar,insight,'');
-  html+=`<section style="border-top:1px solid #dce5e8;padding:14px 0"><h2 style="font-size:17px;margin:0 0 7px">${escapeHtml(weekday)} · <span style="color:${colors[day.verdict]||colors.hold}">${escapeHtml(label)}</span>${day.window?' · '+escapeHtml(day.window):''}</h2><p style="margin:4px 0;line-height:1.45"><strong>${escapeHtml(plan)}</strong> ${escapeHtml(day.reason)}</p><p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0">${escapeHtml(condition+' '+basis)}</p>${timingTable}<p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0"><strong>${day.research_expectation?'Fishing insight (qualitative): ':'Fishing suggestion: '}</strong>${escapeHtml(insight)}</p>`;
+  const factors=renderDailyDecisionFactors(report,day);
+  lines.push(line,condition,basis,...factors.lines,lunar,insight,'');
+  html+=`<section style="border-top:1px solid #dce5e8;padding:14px 0"><h2 style="font-size:17px;margin:0 0 7px">${escapeHtml(weekday)} · <span style="color:${colors[day.verdict]||colors.hold}">${escapeHtml(label)}</span>${day.window?' · '+escapeHtml(day.window):''}</h2><p style="margin:4px 0;line-height:1.45"><strong>${escapeHtml(plan)}</strong> ${escapeHtml(day.reason)}</p><p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0">${escapeHtml(condition+' '+basis)}</p>${factors.html}${timingTable}<p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0"><strong>${day.research_expectation?'Fishing insight (qualitative): ':'Fishing suggestion: '}</strong>${escapeHtml(insight)}</p>`;
   const rough=typeof roughSeasDisplay==='function'?roughSeasDisplay(day,zone):null;
   if(rough){lines.splice(lines.length-1,0,rough.facts,rough.quip);html+=`<p class="rough-seas-facts" style="font-size:12px;line-height:1.5;color:#755422">${escapeHtml(rough.facts)}</p><p class="rough-seas-quip" style="font-size:13px;line-height:1.5;font-weight:bold;color:#a02c2c">${escapeHtml(rough.quip)}</p>`;}
   html+='</section>';
@@ -445,39 +509,6 @@ function render(report) {
  lines.push('Named spots are report leads; verify route within 40 nm and current targeting/harvest rules. GO means the forecast window fits your weather preferences.');
  const news=typeof renderFishingNews==='function'?renderFishingNews(report):null;
  if(news){html+=news.html;lines.push(...news.lines);}
- if(report.writer?.status==='factual_fallback'){
-  const attempted=report.writer.attempts;
-  const failure=report.writer.primary_provider_error?.replaceAll('_',' ')||'response validation failed';
-  const note='Factual report. No validated AI narrative'+(attempted?' after '+attempted+' Gemini attempt'+(attempted===1?'':'s'):'')+' ('+failure+').';
-  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
-  lines.push(note);
- }
- if(report.forecast_table.some(row=>row.morning.decision_factors)){
-  html+='<h2 style="font-size:16px">Forecast decision factors</h2>';
-  lines.push('', 'Forecast decision factors');
-  const colors={GREEN:'#17653a',YELLOW:'#805500',RED:'#a32222'};
-  for(const row of report.forecast_table){
-   const selected=report.daily_outlook.find(day=>day.date===row.date&&day.point_id===row.point_id&&day.verdict==='go');
-   for(const segment of [row.morning,row.afternoon]){
-    if(!segment.decision_factors)continue;
-    const window=segment.name==='morning'?'AM 06:00–12:00':'PM 12:00–18:00';
-    const title=[row.date,row.point_id+' ('+row.zone+')',window,selected?.window===segment.name?'Selected GO window':null].filter(Boolean).join(' · ');
-    html+='<h3 style="font-size:13px;margin:12px 0 4px">'+escapeHtml(title)+'</h3>';
-    html+='<table role="presentation" width="100%" style="table-layout:fixed;border-collapse:collapse;font-size:11px"><tr>';
-    lines.push(title);
-    for(const [index,factor] of segment.decision_factors.entries()){
-     const detail=factor.label+' · '+factor.description;
-     const fullWidth=index>=4;
-     if(fullWidth)html+='<tr>';
-     html+='<td '+(fullWidth?'colspan="4" ':'')+'style="border:1px solid #dce5e8;padding:5px;vertical-align:top;overflow-wrap:anywhere">';
-     html+='<strong style="color:'+colors[factor.color]+'">'+factor.color+'</strong><br>'+escapeHtml(detail)+'</td>';
-     if(index>=3)html+='</tr>';
-     lines.push(factor.color+' '+detail);
-    }
-    html+='</table>';
-   }
-  }
- }
  html+='<h2 style="font-size:16px">Report sources</h2>';
  if(typeof communityDisplayLines==='function')for(const line of communityDisplayLines(report)){
   html+=`<p style="font-size:11px;color:#536775">${escapeHtml(line)}</p>`;lines.push(line);
