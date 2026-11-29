@@ -38,9 +38,17 @@ function evidenceRelevance(e,window,now=new Date().toISOString()){
 function relevantEvidence(items,window,now=new Date().toISOString()){
  return items.filter(e=>evidenceRelevance(e,window,now));
 }
+function publisherSearchLinks(links,source) {
+ const usesArticleTrailingSlash=['spacefish.com','www.sealeveler.com'].includes(source.domain);
+ return (links||[]).filter(link=>sourceUrlAllowed(link.url,source)).map(link=>{
+  const path=link.url.slice(('https://'+source.domain).length);
+  return usesArticleTrailingSlash&&path&&!path.endsWith('/')&&!/\.[a-z0-9]+$/i.test(path)?
+    {...link,url:link.url+'/'}:link;
+ });
+}
 function mergeSearchDiscovery(publisherLinks,searchLinks) {
  const links=Array.isArray(publisherLinks)?publisherLinks:[];
- return [...links,...(searchLinks||[]).filter(search=>!links.some(link=>link.url===search.url)).slice(0,2)];
+ return [...links,...(searchLinks||[]).filter(search=>!links.some(link=>link.url.replace(/\/$/,'')===search.url.replace(/\/$/,''))).slice(0,2)];
 }
 function articleCandidates(discovery,source,month=new Date().getUTCMonth()+1,now=new Date().toISOString()){
  const seen=new Set();

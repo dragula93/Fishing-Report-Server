@@ -60,5 +60,6 @@ test('Tavily only supplies bounded links and sends both discovery paths through 
  const denied={url:'https://spacefish.com/private-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:false};
  const found={url:'https://spacefish.com/offshore-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:true};
  const external={...found,url:'https://other.example/offshore-report'};
+ assert.deepEqual(Array.from(sandbox.publisherSearchLinks([{...found,url:found.url.slice(0,-1)},external],provider),link=>link.url),[found.url]);
  assert.deepEqual(Array.from(sandbox.selectPublisherAndSearchArticles({links:[publisher,denied,external,found]},provider,11),link=>link.url),[publisher.url,found.url]);
 });
