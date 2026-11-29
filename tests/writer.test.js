@@ -26,3 +26,40 @@ test('daily prose stays compact and does not restore a timing disclaimer',()=>{l
 test('conditional weather reassessment is not an invented improving forecast',()=>{const r=response();r.daily[0].tide_moon_note='If forecasts improve, diminishing overnight lunar exposure suggests checking bait through the tide turn.';r.daily[0].evidence_ids.push('research_tides','research_lunar');assert(sandbox.validateWriter(r,packet).valid);r.daily[0].reason='Wind decreases into afternoon.';assert(!sandbox.validateWriter(r,packet).valid);});
 test('reduced lunar exposure is not reduced feeding across separate clauses',()=>{const r=response();r.daily[0].tide_moon_note='Reduced overnight lunar exposure and narrowing tides warrant bait scouting rather than feeding certainty.';r.daily[0].evidence_ids.push('research_tides','research_lunar');assert(sandbox.validateWriter(r,packet).valid);r.daily[0].tide_moon_note='The moon reduces feeding.';assert(!sandbox.validateWriter(r,packet).valid);});
 test('both buoys are checked and the freshest working temperature is selected',()=>{const report={observations:[{station:'41009',status:'ok',observed_at:'2026-10-02T18:00:00Z',water_temperature_f:null},{station:'41113',status:'ok',observed_at:'2026-10-02T18:10:00Z',water_temperature_f:82}]};assert.equal(sandbox.selectedTemperature(report).station,'41113');report.observations[0].water_temperature_f=81;report.observations[0].observed_at='2026-10-02T18:20:00Z';assert.equal(sandbox.selectedTemperature(report).station,'41009');report.observations[0].status='stale';assert.equal(sandbox.selectedTemperature(report).station,'41113');report.observations[1].water_temperature_f=null;assert.equal(sandbox.selectedTemperature(report),null);});
+
+test('native Gemini receives explicit location and separates forecast, catches and RSS',()=>{
+ assert.equal(packet.location.name,ctx.location.name);
+ assert.equal(packet.location.timezone,ctx.location.timezone);
+ assert.deepEqual(JSON.parse(JSON.stringify(packet.location.forecast_points)),ctx.location.forecast_points.map(({id,zone})=>({id,zone})));
+ const graph=require('../workflows/20-location-report.json');
+ const calls=graph.nodes.filter(node=>node.type==='@n8n/n8n-nodes-langchain.googleGemini');
+ assert.equal(calls.length,4);
+ for(const node of calls){
+  assert.match(node.parameters.options.systemMessage,/Port Canaveral, Florida.*offshore Atlantic/);
+  assert.match(node.parameters.options.systemMessage,/News RSS is collected and rendered separately/);
+  assert.match(node.parameters.options.systemMessage,/Copy each verdict exactly from daily_plans/);
+  assert.match(node.parameters.options.systemMessage,/rough_seas_scope_id/);
+  assert.deepEqual(node.parameters.builtInTools,{});
+  assert.match(node.parameters.options.systemMessage,/Use no web search or external tools/);
+ }
+});
+
+test('Tavily only supplies bounded links and sends both discovery paths through robots checks',()=>{
+ const source=require('../workflows/40-source-evidence.json');
+ const report=require('../workflows/20-location-report.json');
+ const call=report.nodes.find(node=>node.name==='Discover Fishing Reports with Tavily');
+ assert.equal(call.parameters.url,'https://api.tavily.com/search');
+ assert.equal(call.parameters.genericAuthType,'httpHeaderAuth');
+ assert.equal(call.retryOnFail,false);
+ for(const name of ['Use HTML Discovery Without Feed','Combine RSS and HTML Discovery']){
+  assert.equal(source.connections[name].main[0][0].node,'Prepare Article Access Check');
+ }
+ assert.equal(source.connections['Prepare Article Access Check'].main[0][0].node,'Check RSS Article Publisher Access');
+ const provider={domain:'spacefish.com',article_limit:2};
+ const publisher={url:'https://spacefish.com/weekly-fishing-report/',title:'Fishing report',robots_allowed:true};
+ const denied={url:'https://spacefish.com/private-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:false};
+ const found={url:'https://spacefish.com/offshore-fishing-report/',title:'Fishing report',discovery:'tavily',robots_allowed:true};
+ const external={...found,url:'https://other.example/offshore-report'};
+ assert.deepEqual(Array.from(sandbox.publisherSearchLinks([{...found,url:found.url.slice(0,-1)},external],provider),link=>link.url),[found.url]);
+ assert.deepEqual(Array.from(sandbox.selectPublisherAndSearchArticles({links:[publisher,denied,external,found]},provider,11),link=>link.url),[publisher.url,found.url]);
+});

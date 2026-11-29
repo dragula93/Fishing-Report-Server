@@ -38,12 +38,31 @@ function evidenceRelevance(e,window,now=new Date().toISOString()){
 function relevantEvidence(items,window,now=new Date().toISOString()){
  return items.filter(e=>evidenceRelevance(e,window,now));
 }
+function publisherSearchLinks(links,source) {
+ const usesArticleTrailingSlash=['spacefish.com','www.sealeveler.com'].includes(source.domain);
+ return (links||[]).filter(link=>sourceUrlAllowed(link.url,source)).map(link=>{
+  const path=link.url.slice(('https://'+source.domain).length);
+  return usesArticleTrailingSlash&&path&&!path.endsWith('/')&&!/\.[a-z0-9]+$/i.test(path)?
+    {...link,url:link.url+'/'}:link;
+ });
+}
+function mergeSearchDiscovery(publisherLinks,searchLinks) {
+ const links=Array.isArray(publisherLinks)?publisherLinks:[];
+ return [...links,...(searchLinks||[]).filter(search=>!links.some(link=>link.url.replace(/\/$/,'')===search.url.replace(/\/$/,''))).slice(0,2)];
+}
 function articleCandidates(discovery,source,month=new Date().getUTCMonth()+1,now=new Date().toISOString()){
  const seen=new Set();
  const scoped=new Map((discovery.links||[]).filter(l=>l.scoped_location_id).map(l=>[l.url.trim().replace(/\/$/,''),l]));
  return (discovery.links||[]).map(link=>({...link,...(scoped.get(link.url.trim().replace(/\/$/,''))||{}),url:link.url.trim()})).filter(link=>{const key=link.url.replace(/\/$/,'');if(seen.has(key))return false;seen.add(key);return link.robots_allowed!==false&&sourceUrlAllowed(link.url,source)&&/fish|offshore|canaveral|snapper|mahi|king|report|cobia|wahoo|grouper|week|captain/i.test(link.title+' '+link.url)&&!/^https:\/\/[^/]+\/?$/.test(link.url)&&!/(?:submission|spacebyte-reports|caught-on-camera|\/charter\/|coupon|\/\d{4}\/\d{2}\/\d{2}\/$)/i.test(link.url);})
  .filter(link=>!link.published_at||!!evidenceRelevance({published_at:link.published_at},{period_start:now.slice(0,4)+'-'+String(month).padStart(2,'0')+'-'+now.slice(8,10)},now))
  .map(link=>{const monthNames=['january','february','march','april','may','june','july','august','september','october','november','december'];const namedMonth=monthNames.findIndex(m=>(link.title+' '+link.url).toLowerCase().includes(m));const delta=namedMonth<0?0:Math.min(Math.abs(month-1-namedMonth),12-Math.abs(month-1-namedMonth));return {...link,score:(link.scoped_location_id?30:0)+(link.published_at?Date.parse(link.published_at)/1e12:0)+(/report|offshore|fishing/i.test(link.title)?5:0)+(/\d{4}|\d{2}-|weekly/i.test(link.url)?10:0)+(namedMonth===month-1?25:0),seasonal_candidate:delta<=2};}).filter(l=>l.seasonal_candidate).sort((a,b)=>Number(!!b.published_at)-Number(!!a.published_at)||(b.published_at&&a.published_at?Date.parse(b.published_at)-Date.parse(a.published_at):b.score-a.score)).slice(0,source.article_limit);
+}
+function selectPublisherAndSearchArticles(discovery,source,month) {
+ const links=discovery.links||[];
+ const publisher=articleCandidates({links:links.filter(link=>link.discovery!=='tavily')},source,month);
+ const search=articleCandidates({links:links.filter(link=>link.discovery==='tavily')},source,month).slice(0,1);
+ if(!search.length)return publisher;
+ return [...publisher.slice(0,Math.max(1,source.article_limit-1)),...search].slice(0,source.article_limit);
 }
 function evidenceDate(doc,sentence,now){
  const published=doc.published_at && Number.isFinite(Date.parse(doc.published_at))?doc.published_at:null;

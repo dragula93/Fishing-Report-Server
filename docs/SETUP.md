@@ -101,7 +101,13 @@ After the owner exists, run:
 sudo bash scripts/install.sh
 ```
 
-The installer refuses an existing report schema. It applies SQL migrations 001–006, privately binds the Postgres credential, imports all eight workflows inactive, applies local configuration/subscribers with sending gated off, deletes its temporary plaintext credential file, then restarts n8n. The generated workflow bindings remain under ignored `artifacts/private/`. This is a **fresh installation** importer, not an upgrade command.
+The installer refuses an existing report schema. It applies SQL migrations 001–007, privately binds the Postgres credential, imports all eight workflows inactive, applies local configuration/subscribers with sending gated off, deletes its temporary plaintext credential file, then restarts n8n. The generated workflow bindings remain under ignored `artifacts/private/`. Use the installer for fresh deployments.
+
+To enable report writing, create a Google Gemini (PaLM) API credential in n8n and bind it to all four **Call Google Gemini Writer** nodes in the Location Report workflow. Set `llm.model` to a Gemini model available to that credential and enable `llm.enabled`. The writer summarizes the evidence packet with web tools disabled. It reserves up to four calls, waits 60, 120, and 240 seconds before eligible retries, and renders the factual report if Gemini produces no validated narrative. Existing deployments need migration `sql/007-writer-retries.sql` before publishing these nodes.
+
+For optional live discovery, bind a Tavily bearer credential to **Discover Fishing Reports with Tavily** using n8n HTTP Header Auth. Set `tavily_discovery.enabled=true` in the database configuration after a successful test. The workflow makes one basic search per eligible report run. Original publisher pages pass the existing domain, robots, freshness and location checks before their findings reach Gemini. Publisher listings and RSS are also collected when Tavily is unavailable.
+
+The example configuration enables NOAA thunderstorm point chance. An overlapping peak below 50% is green with complete coverage, 50–80% is yellow, and above 80% is red and blocks the affected window. Official alerts retain their own decision checks. The AM/PM report indicators use the location's forecast points and vessel preferences.
 
 In the editor verify **Fishing Report - Database** uses `postgres:5432`, database `fishing`, user `fishing_app`, and the locally generated application password. SSL is disabled only for the private Compose network. Check child references and error workflow settings against ARCHITECTURE.md. Stable IDs should survive CLI import; reselect children if importing manually gives new IDs.
 

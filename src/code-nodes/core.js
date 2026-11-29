@@ -97,6 +97,8 @@ function gridIntervals(field,targetUnit) {
     const [start,duration]=row.validTime.split('/');
     const end=new Date(Date.parse(start)+durationHours(duration)*3600000).toISOString();
     let value=row.value;
+    if(targetUnit==='percent' && (!Number.isFinite(value)||value<0||value>100||
+      ![null,undefined,'wmoUnit:percent','nwsUnit:percent','%'].includes(field.uom))) value=null;
     if(value!==null && typeof value==='number') {
       if(targetUnit==='knots') {
         if(field.uom==='wmoUnit:km_h-1') value/=1.852;
@@ -107,14 +109,14 @@ function gridIntervals(field,targetUnit) {
         else if(field.uom!=='wmoUnit:ft') value=null;
       } else if(targetUnit==='seconds' && !['nwsUnit:s','wmoUnit:s'].includes(field.uom)) value=null;
     }
-    return {start,end,value:value===null?null:(typeof value==='number'&&targetUnit!=='feet'?Math.round(value*100)/100:value),unit:targetUnit||field.uom};
+    return {start,end,value:value===null?null:(typeof value==='number'&&!['feet','percent'].includes(targetUnit)?Math.round(value*100)/100:value),unit:targetUnit||field.uom};
   });
 }
 function normalizeGrid(collector,context,now=new Date().toISOString()) {
   if(collector.status==='failed') return collector;
   const data=collector.raw.properties;
   if(!data) return {...collector,status:'failed',error:'Missing grid properties'};
-  const fields={wind_knots:gridIntervals(data.windSpeed,'knots'),gust_knots:gridIntervals(data.windGust,'knots'),wind_direction:gridIntervals(data.windDirection),seas_ft:gridIntervals(data.waveHeight,'feet'),period_seconds:gridIntervals(data.wavePeriod,'seconds'),period2_seconds:gridIntervals(data.wavePeriod2,'seconds'),weather:gridIntervals(data.weather),hazards:gridIntervals(data.hazards)};
+  const fields={wind_knots:gridIntervals(data.windSpeed,'knots'),gust_knots:gridIntervals(data.windGust,'knots'),wind_direction:gridIntervals(data.windDirection),seas_ft:gridIntervals(data.waveHeight,'feet'),period_seconds:gridIntervals(data.wavePeriod,'seconds'),period2_seconds:gridIntervals(data.wavePeriod2,'seconds'),thunder_percent:gridIntervals(data.probabilityOfThunder,'percent'),weather:gridIntervals(data.weather),hazards:gridIntervals(data.hazards)};
   const issued=data.updateTime||data.generatedAt||null;
   const stale=!issued || (Date.parse(now)-Date.parse(issued))>context.config.quality.forecast_max_age_hours*3600000;
   return {...collector,status:stale?'stale':'ok',issued_at:issued,records:[{point_id:collector.point_id,zone:collector.zone,fields}],warnings:stale?['Forecast issuance is missing or stale']:[],coverage:Object.fromEntries(Object.entries(fields).map(([k,v])=>[k,v.filter(r=>r.value!==null).at(-1)?.end||null]))};
@@ -176,6 +178,62 @@ function conditionPreference(summary,vessel,hazards=[]) {
   if(summary.gust_knots.max>gustLimit)return 'outside combined wind/gust preference';
   return 'within configured preferences; recheck before departure';
 }
+function thunderstormDecision(fields,start,end,fresh,policy,mentioned) {
+  const chance=numericSummary(fields.thunder_percent||[],start,end);
+  const weather=numericSummary((fields.weather||[]).filter(row=>Array.isArray(row.value))
+    .map(row=>({...row,value:0})),start,end);
+  const peak=fresh?chance.max:null;
+  const blocking=policy?.enabled ? peak!==null&&peak>policy.red_above_percent : mentioned;
+  const complete=chance.coverage==='complete';
+  const noneReported=fresh&&!mentioned&&peak===null&&weather.coverage==='complete';
+  const color=blocking?'RED':noneReported||fresh&&complete&&peak<policy?.yellow_from_percent?'GREEN':'YELLOW';
+  const description=peak!==null
+    ? String(peak)+'% peak overlapping forecast-period point chance'+(complete?'':' (partial coverage)')
+    : noneReported?'None reported':fresh?'Point chance unreported':'Fresh forecast unavailable';
+  return {peak,blocking,color,description};
+}
+function decisionFactors(values,vessel,fresh,alertsChecked,hazards,thunderstorm) {
+  const rule=values.seas_ft.max===null?null:vessel.wave_period_rules?.find(r=>r.max_exclusive?
+    values.seas_ft.max<r.max_seas_ft:values.seas_ft.max<=r.max_seas_ft);
+  const gustLimit=values.wind_knots.max===null?null:values.wind_knots.max<15?
+    vessel.max_gust_below_15_knots:vessel.max_gust_at_or_above_15_knots;
+  function metric(label,summary,unit,limit,minimum=false,strict=false,dependencyReady=true) {
+    const actual=minimum?summary.min:summary.max;
+    const applicable=Number.isFinite(limit);
+    const tested=fresh&&actual!==null&&applicable;
+    const fails=tested&&(minimum?(strict?actual<=limit:actual<limit):(strict?actual>=limit:actual>limit));
+    const near=tested&&(minimum?actual<=limit*1.1:actual>=limit*0.9);
+    const complete=tested&&summary.coverage==='complete'&&dependencyReady;
+    const reason=!fresh?'stale or unavailable forecast':!applicable?'limit dependency unavailable':
+      fails?'outside limit':!complete?'incomplete forecast or dependency':near?'near limit':'within limit';
+    const comparator=minimum?(strict?'>':'≥'):(strict?'<':'≤');
+    const reading=actual===null?'Unavailable':actual.toFixed(1)+' '+unit;
+    const threshold=applicable?' (limit '+comparator+limit+' '+unit+')':'';
+    return {label,color:fails?'RED':complete&&!near?'GREEN':'YELLOW',description:reading+threshold+' · '+reason};
+  }
+  return [
+    metric('Waves',values.seas_ft,'ft',vessel.max_seas_ft),
+    metric('Wave period',values.period_seconds,'s',rule?.min_period_seconds,true,rule?.period_exclusive,values.seas_ft.coverage==='complete'),
+    metric('Sustained wind',values.wind_knots,'kt',vessel.max_wind_knots,false,true),
+    metric('Gusts',values.gust_knots,'kt',gustLimit,false,false,values.wind_knots.coverage==='complete'),
+    {label:'Thunderstorms',color:thunderstorm.color,description:thunderstorm.description},
+    {label:'Official alerts / hazards',color:hazards.length?'RED':alertsChecked&&fresh?'GREEN':'YELLOW',
+      description:hazards.join(', ')||(alertsChecked&&fresh?'None reported':'Coverage unavailable')}
+  ];
+}
+function forecastWindDirection(intervals,start,end,fresh) {
+  if(!fresh)return 'Direction unavailable';
+  const valid=intervals.filter(row=>Number.isFinite(row.value)&&row.value>=0&&row.value<=360&&
+    [null,undefined,'degrees','wmoUnit:degree_(angle)','wmoUnit:deg','nwsUnit:degree_(angle)'].includes(row.unit)&&
+    Date.parse(row.start)<Date.parse(end)&&Date.parse(row.end)>Date.parse(start));
+  const coverage=numericSummary(valid,start,end).coverage;
+  if(!valid.length)return 'Direction unreported';
+  const compass=['N','NNE','NE','ENE','E','ESE','SE','SSE','S','SSW','SW','WSW','W','WNW','NW','NNW'];
+  const sectors=[...new Set(valid.sort((a,b)=>Date.parse(a.start)-Date.parse(b.start))
+    .map(row=>compass[Math.round(row.value/22.5)%16]))];
+  const label=sectors.length>4?'Variable':'From '+sectors.join(' / ');
+  return label+(coverage==='partial'?' (partial coverage)':'');
+}
 function forecastTable(context) {
   const grids=context.collectors.filter(c=>c.source_id.startsWith('grid_'));
   const alerts=context.collectors.find(c=>c.source_id==='nws_alerts');
@@ -188,8 +246,17 @@ function forecastTable(context) {
       const hazards=(alerts?.records||[]).filter(r=>Date.parse(r.onset||r.effective)<Date.parse(end)&&Date.parse(r.ends||r.expires)>Date.parse(start));
       const gridHazards=(fields.hazards||[]).filter(r=>Date.parse(r.start)<Date.parse(end)&&Date.parse(r.end)>Date.parse(start)&&Array.isArray(r.value)&&r.value.length);
       const weather=(fields.weather||[]).filter(r=>Date.parse(r.start)<Date.parse(end)&&Date.parse(r.end)>Date.parse(start)).flatMap(r=>r.value||[]).filter(w=>/thunder/i.test(w.weather||''));
-      const preference=!alerts||alerts.status==='failed'?'insufficient information: alert status unavailable':grid?.status==='stale'?'insufficient information: stale forecast':conditionPreference(values,context.location.vessel,[...hazards,...gridHazards,...weather]);
-      return {name,start,end,...values,preference,hazards:hazards.map(h=>h.event),thunderstorm_forecast:weather.length>0,grid_hazards:gridHazards.flatMap(r=>r.value)};
+      const thunderstorm=thunderstormDecision(fields,start,end,grid?.status==='ok',context.config?.thunderstorm_policy,weather.length>0);
+      const official=[...hazards,...gridHazards];
+      const preference=!alerts||alerts.status==='failed'?'insufficient information: alert status unavailable':
+        grid?.status==='stale'?'insufficient information: stale forecast':official.length?'official hazard applies; review alert':
+        thunderstorm.blocking?'outside thunderstorm preference':conditionPreference(values,context.location.vessel);
+      const officialLabels=[...hazards.map(h=>h.event),...gridHazards.flatMap(r=>r.value)
+        .map(h=>[h.phenomenon,h.significance].filter(Boolean).join(' ')||'NOAA grid hazard')];
+      const decision_factors=decisionFactors(values,context.location.vessel,grid?.status==='ok',
+        ['ok','empty'].includes(alerts?.status),officialLabels,thunderstorm);
+      const wind_direction=forecastWindDirection(fields.wind_direction||[],start,end,grid?.status==='ok');
+      return {name,start,end,...values,wind_direction,preference,hazards:hazards.map(h=>h.event),thunderstorm_forecast:weather.length>0,thunderstorm,decision_factors,grid_hazards:gridHazards.flatMap(r=>r.value)};
     });
     const [day,morning,afternoon]=segments;
     let trend='trend unavailable';
@@ -280,9 +347,9 @@ function renderDetailed(report) {
   if(!report.observations.length)lines.push('Observations unavailable.');
   lines.push('','## Report daytime conditions','Local daytime comparison: morning 06:00–12:00; afternoon 12:00–18:00. These are display intervals, not suggested departure times.','');
   lines.push('| Date / area | Wind / gusts | Seas | Period | Preference / hazards | Trend |','|---|---|---|---|---|---|');
-  for(const row of report.forecast_table)lines.push(`| ${row.date} / ${row.zone} | ${range(row.day.wind_knots,'kt')} / gusts ${range(row.day.gust_knots,'kt')} | ${range(row.day.seas_ft,'ft')} | ${range(row.day.period_seconds,'s')} | ${row.day.preference}; ${row.alert_status==='unavailable'?'alert status unavailable':row.day.hazards.join(', ')||'no active alert in this interval'}${row.day.thunderstorm_forecast?'; thunderstorms forecast':''} | ${row.trend} |`);
+  for(const row of report.forecast_table)lines.push(`| ${row.date} / ${row.zone} | ${range(row.day.wind_knots,'kt')}${row.day.wind_direction?' · '+row.day.wind_direction:''} / gusts ${range(row.day.gust_knots,'kt')} | ${range(row.day.seas_ft,'ft')} | ${range(row.day.period_seconds,'s')} | ${row.day.preference}; ${row.alert_status==='unavailable'?'alert status unavailable':row.day.hazards.join(', ')||'no active alert in this interval'}${row.day.thunderstorm_forecast?'; thunderstorms forecast':''} | ${row.trend} |`);
   lines.push('','## Saturday/Sunday morning and afternoon');
-  for(const row of report.forecast_table.filter(r=>report.window.weekend.includes(r.date)))for(const segment of [row.morning,row.afternoon])lines.push(`- ${row.date} ${row.zone} ${segment.name}: ${range(segment.wind_knots,'kt')} wind; gusts ${range(segment.gust_knots,'kt')}; ${range(segment.seas_ft,'ft')} seas; ${range(segment.period_seconds,'s')} period. ${segment.preference}.`);
+  for(const row of report.forecast_table.filter(r=>report.window.weekend.includes(r.date)))for(const segment of [row.morning,row.afternoon])lines.push(`- ${row.date} ${row.zone} ${segment.name}: ${range(segment.wind_knots,'kt')} wind${segment.wind_direction?' · '+segment.wind_direction:''}; gusts ${range(segment.gust_knots,'kt')}; ${range(segment.seas_ft,'ft')} seas; ${range(segment.period_seconds,'s')} period. ${segment.preference}.`);
   const ocean=renderOceanSection(report.ocean_features,zone);lines.push('',...ocean.lines,'');
   lines.push('','## Recent fishing evidence');
   const current=report.evidence.filter(e=>e.current_qualifying);
@@ -332,6 +399,40 @@ function renderDetailed(report) {
   html+='</main></body></html>';
   return {html,text,markdown,subject:`${report.fixture?'[FIXTURE] ':''}${report.delayed?'[DELAYED] ':''}${report.title}`};
 }
+function renderDailyDecisionFactors(report,day) {
+ const rows=report.forecast_table.filter(row=>row.date===day.date&&row.morning.decision_factors);
+ if(day.historical||!rows.length)return {html:'',lines:[]};
+ const heading='Decision factors · AM / PM';
+ const lines=[heading];
+ const palette={GREEN:['#e4f3e7','#17653a'],YELLOW:['#fff1cc','#694900'],RED:['#fbe7e4','#912424']};
+ const cell='padding:6px 5px;border:1px solid #d4dfe3;vertical-align:top;text-align:left;overflow-wrap:anywhere';
+ let html='<h3 style="font-size:14px;margin:12px 0 5px">'+heading+'</h3>';
+ html+='<table aria-label="AM and PM decision factors" width="100%" style="table-layout:fixed;border-collapse:collapse;font-size:11px;line-height:1.4"><thead><tr>';
+ for(const label of ['Waves','Period','Wind','Gusts'])html+='<th style="'+cell+';background:#eef4f6">'+label+'</th>';
+ html+='</tr></thead><tbody>';
+ for(const row of rows)for(const segment of [row.morning,row.afternoon]){
+  if(!segment.decision_factors)continue;
+  const point=row.point_label||row.point_id;
+  const window=segment.name==='morning'?'AM 06:00–12:00':'PM 12:00–18:00';
+  const selected=day.point_id===row.point_id&&day.window===segment.name&&day.verdict==='go';
+  const title=[point[0].toUpperCase()+point.slice(1),row.zone,window,selected?'Selected GO window':null].filter(Boolean).join(' · ');
+  lines.push(title);
+  html+='<tr><th scope="rowgroup" colspan="4" style="'+cell+';background:#eaf1f4">'+escapeHtml(title)+'</th></tr><tr>';
+  for(const [index,factor] of segment.decision_factors.entries()){
+   const [background,color]=palette[factor.color]||palette.YELLOW;
+   const style=cell+';background-color:'+background+';color:'+color;
+   const status='<strong>● '+escapeHtml(factor.color)+'</strong>';
+   const label=escapeHtml(factor.label);
+   const detail=escapeHtml(factor.description);
+   const windDirection=index===2?segment.wind_direction:null;
+   if(index<4)html+='<td bgcolor="'+background+'" style="'+style+'">'+status+'<br>'+detail+(windDirection?'<br>'+escapeHtml(windDirection):'')+'</td>';
+   else html+='<tr><td bgcolor="'+background+'" colspan="4" style="'+style+'"><strong>'+label+'</strong> · '+status+' — '+detail+'</td></tr>';
+   if(index===3)html+='</tr>';
+   lines.push(factor.label+' · '+factor.color+' — '+factor.description+(windDirection?' · '+windDirection:''));
+  }
+ }
+ return {html:html+'</tbody></table>',lines};
+}
 function render(report) {
  if(!report.daily_outlook?.length)return renderDetailed(report);
  const zone=report.window.timezone,lines=[report.title,report.fixture?'SYNTHETIC FIXTURE — NOT CURRENT CONDITIONS':report.delayed?'Delayed Wednesday replay':'',report.overview,''];
@@ -347,7 +448,37 @@ function render(report) {
  const water=selectedTemperature(report);
  const waterNote=water?`Latest ${water.station==='41113'?'nearshore':'offshore'} surface water: ${water.water_temperature_f.toFixed(1)}°F · buoy ${water.station} · ${new Intl.DateTimeFormat('en-US',{timeZone:zone,month:'short',day:'numeric',hour:'numeric',minute:'2-digit',timeZoneName:'short'}).format(new Date(water.observed_at))}.`:'Surface water temperature: no fresh reading available.';
  html+=`<p style="font-size:12px;color:#536775">${escapeHtml(waterNote)}</p>`;lines.push(waterNote,'');
+ if(report.writer?.status==='factual_fallback'){
+  const attempted=report.writer.attempts;
+  const failure=report.writer.primary_provider_error?.replaceAll('_',' ')||'response validation failed';
+  const note='Factual report. No validated AI narrative'+(attempted?' after '+attempted+' Gemini attempt'+(attempted===1?'':'s'):'')+' ('+failure+').';
+  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
+ else if(report.writer?.status==='validated'){
+  const note='AI summary: Google Gemini ('+report.writer.model+'), validated against report evidence and weather limits.';
+  html+='<p style="font-size:12px">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
+ if(report.collected_at&&Number.isFinite(Date.parse(report.collected_at))){
+  const collected='Conditions collected '+new Intl.DateTimeFormat('en-US',{timeZone:zone,dateStyle:'medium',timeStyle:'short'}).format(new Date(report.collected_at))+' local time';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(collected)+'</p>';
+  lines.push(collected);
+ }
+ if(report.forecast_table.some(row=>row.morning.decision_factors)){
+  const legend='GREEN within limits. YELLOW near a limit or forecast incomplete. RED outside limits or an official hazard. Thunderstorm point chance of 50–80% is yellow and nonblocking. Above 80% is red.';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(legend)+'</p>';
+  lines.push(legend);
+ }
+ const collectedDate=Number.isFinite(Date.parse(report.collected_at))?localDate(report.collected_at,zone):null;
+ const livePreview=report.namespace==='test'&&!report.fixture&&report.window.dates.includes(collectedDate);
+ if(livePreview&&collectedDate>report.window.period_start){
+  const note='Live preview begins '+collectedDate+'. Earlier days have already elapsed.';
+  html+='<p style="font-size:12px;color:#536775">'+escapeHtml(note)+'</p>';
+  lines.push(note);
+ }
  for(const day of report.daily_outlook){
+  if(livePreview&&day.date<collectedDate)continue;
   const weekday=new Intl.DateTimeFormat('en-US',{timeZone:'UTC',weekday:'short',month:'short',day:'numeric'}).format(new Date(day.date+'T12:00:00Z'));
   const label=(labels[day.verdict]||labels.hold)+(day.historical?' · Previously issued; not refreshed':''),option=day.option;
   const row=report.forecast_table.find(r=>r.date===day.date&&r.point_id===(day.point_id||'nearshore'));
@@ -355,7 +486,7 @@ function render(report) {
   const location=option?(option.spots.filter(s=>!/nearshore reefs/.test(s)).slice(0,2).join(' / ')||({beach:'local beach',nearshore:'nearshore reefs / structure',offshore:'offshore water within your range'}[option.area])):'';
   const plan=option?`${methodLabel[option.method]||option.method} — ${location}; ${option.species}.`:'No fishing trip plan recommended.';
   const selectedScope=day.rough_seas_scopes?.length&&day.point_id&&day.window?`${day.point_id==='nearshore'?'Nearshore':'Offshore'} ${day.window}: `:'';
-  const condition=segment?`${selectedScope}${range(segment.wind_knots,'kt')} wind; ${range(segment.seas_ft,'ft')} seas / ${range(segment.period_seconds,'s')}.`:'';
+  const condition=segment?`${selectedScope}${range(segment.wind_knots,'kt')} wind${segment.wind_direction?' · '+segment.wind_direction:''}; ${range(segment.seas_ft,'ft')} seas / ${range(segment.period_seconds,'s')}.`:'';
   const timing=day.tide_moon||{};
   const moon=[timing.moon_phase||'Unavailable',Number.isFinite(timing.illumination_percent)?`${timing.illumination_percent.toFixed(0)}% illuminated`:null,timing.preceding_night?`Moon up ${timing.preceding_night.moon_above_horizon_hours.toFixed(1)} h overnight`:null].filter(Boolean);
   const tideCells=['H','L'].map(type=>(timing.tides||[]).filter(t=>t.type===type).map(t=>`${clock(t.time_utc,zone)} (${t.height_ft.toFixed(1)} ft)`));
@@ -366,8 +497,9 @@ function render(report) {
   const insight=`${Number.isFinite(timing.tide_range_ft)?`Port tide swing ${timing.tide_range_ft.toFixed(1)} ft (${(timing.tides||[])[0]?.datum||'datum unknown'}). `:''}${day.tide_moon_note}`;
   const basis=option?`${option.basis}; ${option.bite_assessment==='slow'?'latest reported bite slow':option.basis.startsWith('current')?'reported activity':'historical lead'}.`:'';
   const line=`${weekday}: ${label}${day.window?' ('+day.window+')':''}. ${plan} ${day.reason}`;
-  lines.push(line,condition,basis,lunar,insight,'');
-  html+=`<section style="border-top:1px solid #dce5e8;padding:14px 0"><h2 style="font-size:17px;margin:0 0 7px">${escapeHtml(weekday)} · <span style="color:${colors[day.verdict]||colors.hold}">${escapeHtml(label)}</span>${day.window?' · '+escapeHtml(day.window):''}</h2><p style="margin:4px 0;line-height:1.45"><strong>${escapeHtml(plan)}</strong> ${escapeHtml(day.reason)}</p><p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0">${escapeHtml(condition+' '+basis)}</p>${timingTable}<p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0"><strong>${day.research_expectation?'Fishing insight (qualitative): ':'Fishing suggestion: '}</strong>${escapeHtml(insight)}</p>`;
+  const factors=renderDailyDecisionFactors(report,day);
+  lines.push(line,condition,basis,...factors.lines,lunar,insight,'');
+  html+=`<section style="border-top:1px solid #dce5e8;padding:14px 0"><h2 style="font-size:17px;margin:0 0 7px">${escapeHtml(weekday)} · <span style="color:${colors[day.verdict]||colors.hold}">${escapeHtml(label)}</span>${day.window?' · '+escapeHtml(day.window):''}</h2><p style="margin:4px 0;line-height:1.45"><strong>${escapeHtml(plan)}</strong> ${escapeHtml(day.reason)}</p><p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0">${escapeHtml(condition+' '+basis)}</p>${factors.html}${timingTable}<p style="font-size:12px;line-height:1.5;color:#536775;margin:5px 0"><strong>${day.research_expectation?'Fishing insight (qualitative): ':'Fishing suggestion: '}</strong>${escapeHtml(insight)}</p>`;
   const rough=typeof roughSeasDisplay==='function'?roughSeasDisplay(day,zone):null;
   if(rough){lines.splice(lines.length-1,0,rough.facts,rough.quip);html+=`<p class="rough-seas-facts" style="font-size:12px;line-height:1.5;color:#755422">${escapeHtml(rough.facts)}</p><p class="rough-seas-quip" style="font-size:13px;line-height:1.5;font-weight:bold;color:#a02c2c">${escapeHtml(rough.quip)}</p>`;}
   html+='</section>';
@@ -400,7 +532,7 @@ function render(report) {
  for(const [url,title] of requested){html+=`<p style="font-size:12px;margin:5px 0">${safeLink(url,title)}</p>`;lines.push(title+': '+url);}
  for(const e of (report.evidence||[]).filter(e=>e.regional_context_only).slice(0,2))sourceLinks.set(e.url,{title:'Regional context — '+e.title,date:e.fishing_date||'trip date unknown'});
  for(const [url,s] of [...sourceLinks].slice(0,24)){html+=`<p style="font-size:12px;margin:5px 0">${safeLink(url,s.title)} · ${escapeHtml(s.date)}</p>`;lines.push(s.title+' ('+s.date+'): '+url);}
- if(report.bite_research?.status==='live_researched'){
+ if(['live_researched','provided_research'].includes(report.bite_research?.status)){
   const used=new Set(report.daily_outlook.flatMap(d=>d.evidence_ids||[]));
   const links=report.bite_research.sources.filter(s=>used.has(s.evidence_id));
   html+=`<p style="font-size:10px;color:#536775">Fishing insight references: ${links.map(s=>safeLink(s.url,s.title)).join(' · ')}</p>`;

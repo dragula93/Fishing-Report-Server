@@ -40,7 +40,7 @@ function writerPacket(context) {
  for(const observation of research.temperature_observations)evidence['temperature_'+observation.station]=observation;
  context.report.bite_research={sources:research.sources,status:'pending',expectation_type:'researched qualitative expectation'};
  const daily=context.report.daily_outlook.filter(p=>!p.historical).map(p=>({date:p.date,verdict:p.verdict,candidate_id:p.candidate_id,window:p.window,point_id:p.point_id,reason:p.reason,prospect:p.prospect,allowed_choices:p.allowed_choices,rough_seas_scopes:p.rough_seas_scopes||[],rough_seas_scope_id:p.rough_seas_scope_id||null}));
- return {schema_version:'1.0',location_id:context.location_id,window:context.window,freshness_policy:{max_report_age_days:28,max_seasonal_offset_days:56,as_of:context.collected_at},seasonal_outlook:context.evidence.filter(e=>Number.isInteger(e.seasonal_rating)).map(e=>({species:e.species,month:e.seasonal_month,rating:e.seasonal_rating,scale:e.rating_scale,url:e.url,retrieved_at:e.retrieved_at})),refresh_dates:daily.map(p=>p.date),historical_dates:context.report.daily_outlook.filter(p=>p.historical).map(p=>p.date),model:context.config.llm.model||null,evidence,research,allowed_targets:eligibleTargets({...context,evidence:included}),fishing_options:options,daily_plans:daily,limitations:context.report.warnings,community_research:context.report.community_research||null,marine_data_available:context.report.outlook_mode!=='data_unavailable'};
+ return {schema_version:'1.0',location_id:context.location_id,location:{name:context.location.name,timezone:context.location.timezone,marine_zones:context.location.marine_zones,forecast_points:context.location.forecast_points.map(({id,zone})=>({id,zone})),max_one_way_distance:context.location.max_one_way_distance},window:context.window,freshness_policy:{max_report_age_days:28,max_seasonal_offset_days:56,as_of:context.collected_at},seasonal_outlook:context.evidence.filter(e=>Number.isInteger(e.seasonal_rating)).map(e=>({species:e.species,month:e.seasonal_month,rating:e.seasonal_rating,scale:e.rating_scale,url:e.url,retrieved_at:e.retrieved_at})),refresh_dates:daily.map(p=>p.date),historical_dates:context.report.daily_outlook.filter(p=>p.historical).map(p=>p.date),model:context.config.llm.model||null,evidence,research,allowed_targets:eligibleTargets({...context,evidence:included}),fishing_options:options,daily_plans:daily,limitations:context.report.warnings,community_research:context.report.community_research||null,marine_data_available:context.report.outlook_mode!=='data_unavailable'};
 }
 function validateWriter(result,packet) {
  const errors=[],roughWarnings=[];const fail=x=>errors.push(x);
@@ -82,7 +82,9 @@ function validateWriter(result,packet) {
   // aggregate "mixed" label must not erase the underlying component comparison.
   if(weatherTrend&&/\b(?:improv|decreas)\w*/i.test(weatherText)&&!deltas.some(d=>d<0))fail('Improvement is not supported by cited forecast');
   if(weatherTrend&&/\b(?:deteriorat|increas)\w*/i.test(weatherText)&&!deltas.some(d=>d>0))fail('Deterioration is not supported by cited forecast');
-  if(/\bthunderstorms?\b/i.test(text)&&!supported.some(e=>e.kind==='forecast'&&(e.day.thunderstorm_forecast||e.morning.thunderstorm_forecast||e.afternoon.thunderstorm_forecast)))fail('Storm claim is not supported by cited forecast');
+  if(/\bthunderstorms?\b/i.test(text)&&!supported.some(e=>e.kind==='forecast'&&[e.day,e.morning,e.afternoon].some(segment=>segment.thunderstorm_forecast||segment.thunderstorm?.peak>0)))fail('Storm claim is not supported by cited forecast');
+  if(/(?:stop|cancel|stay ashore|don['’]t go|no.go|hold|avoid|unsafe).{0,55}(?:thunderstorm|lightning)|(?:thunderstorm|lightning).{0,55}(?:stop|cancel|stay ashore|don['’]t go|no.go|hold|avoid|unsafe)/i.test(text)&&
+   !forecasts.some(e=>[e.morning,e.afternoon].some(segment=>segment.thunderstorm?.blocking)))fail('Cited thunderstorm forecast does not block a fishing window');
  };
  if(!Array.isArray(result.daily)||result.daily.length!==(packet.refresh_dates||packet.window.dates).length)fail('Expected one daily recommendation per refreshed report date');
  const seenDates=new Set();
@@ -117,13 +119,13 @@ function validateWriter(result,packet) {
  for(const item of result.limitations||[])if(typeof item==='string'&&(/\d|https?:|[%<>]/.test(item)||item.length>1000))fail('Invalid limitation text');
  return {valid:errors.length===0,errors:[...new Set(errors)],rough_seas_warnings:roughWarnings};
 }
-function applyWriter(context,response) {
+function applyWriter(context,response,{evidenceOnly=false}={}) {
  const body=response?.body??response;
  const validation=body?.status==='ok'?validateWriter(body.result,context.writer_packet):{valid:false,errors:[body?.error||'Writer unavailable']};
  context.writer_validation=validation;
- if(validation.valid&&!context.use_fixtures&&context.writer_packet.research?.sources?.length&&!(body?.research?.web_search_calls>0)){validation.valid=false;validation.errors.push('Writer did not perform the required live research');}
- context.report.writer={backend:'codex_chatgpt',status:validation.valid?'validated':'factual_fallback',usage:body?.usage||null,validation_errors:validation.errors};
- if(context.report.bite_research)context.report.bite_research={...context.report.bite_research,status:validation.valid&&body?.research?.web_search_calls>0?'live_researched':'unavailable',web_search_calls:body?.research?.web_search_calls||0,checked_at:body?.research?.checked_at||null};
+ if(validation.valid&&!evidenceOnly&&!context.use_fixtures&&context.writer_packet.research?.sources?.length&&!(body?.research?.web_search_calls>0)){validation.valid=false;validation.errors.push('Writer did not perform the required live research');}
+ context.report.writer={backend:'codex_chatgpt',attempts:context.writer_attempt||null,primary_provider_error:body?.error||null,status:validation.valid?'validated':'factual_fallback',usage:body?.usage||null,validation_errors:validation.errors};
+ if(context.report.bite_research)context.report.bite_research={...context.report.bite_research,status:validation.valid?(evidenceOnly?'provided_research':body?.research?.web_search_calls>0?'live_researched':'unavailable'):'unavailable',web_search_calls:body?.research?.web_search_calls||0,checked_at:body?.research?.checked_at||null};
  if(validation.valid){context.report.overview_claims=body.result.overview;context.report.overview=body.result.overview.map(x=>x.sentence).join(' ');context.report.recommendations=body.result.recommendations;context.report.warnings.push(...body.result.limitations);context.report.daily_outlook=context.report.daily_outlook.map(plan=>{if(plan.historical)return plan;const item=body.result.daily.find(d=>d.date===plan.date);const option=context.writer_packet.fishing_options.find(o=>o.candidate_id===item.candidate_id)||null;return {...plan,...item,option,research_expectation:item.evidence_ids.some(id=>context.writer_packet.evidence[id]?.kind==='research')};});context.report.outlook_mode=context.report.daily_outlook.some(d=>d.verdict==='go')?'conditional_outlook':'limited_evidence';}
  if(validation.valid&&typeof applyRoughSeasWriter==='function')applyRoughSeasWriter(context,body.result.daily);
  return context;
